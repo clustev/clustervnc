@@ -87,6 +87,11 @@ struct ViewerSessionView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 230)
                 .disabled(!isConnected)
+                .overlay(alignment: .trailing) {
+                    FileTransferIndicator(state: model.fileTransferIndicator)
+                        .padding(.trailing, 8)
+                        .allowsHitTesting(false)
+                }
 
                 displaySelector
             }
@@ -1098,6 +1103,39 @@ private extension View {
             Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.8)
                 .allowsHitTesting(false)
         }
+    }
+}
+
+private struct FileTransferIndicator: View {
+    let state: FileTransferIndicatorState
+
+    private var color: Color {
+        switch state {
+        case .idle, .transferring: .white
+        case .completed: .green
+        case .failed: .red
+        }
+    }
+
+    private var description: String {
+        switch state {
+        case .idle: "No file transfer"
+        case .transferring: "File transfer in progress"
+        case .completed: "File transfer completed"
+        case .failed: "File transfer failed"
+        }
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.1, paused: state != .transferring)) { context in
+            let phase = context.date.timeIntervalSinceReferenceDate * .pi * 2 / 1.2
+            Circle()
+                .fill(color)
+                .opacity(state == .transferring ? 0.25 + 0.75 * (0.5 + 0.5 * cos(phase)) : 1)
+        }
+        .frame(width: 8, height: 8)
+        .accessibilityLabel(description)
+        .help(description)
     }
 }
 

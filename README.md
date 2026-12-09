@@ -6,10 +6,10 @@ Native macOS VNC viewer built with SwiftUI and AppKit, with a two-pane file mana
 
 ## Features
 
-- Multiple independent remote desktop sessions, with automatic reconnection after an interrupted connection.
+- Multiple independent remote desktop sessions, with automatic reconnection after an interrupted connection. Outside file transfers, the client waits 10 seconds without server data before reconnecting.
 - Fit and fixed zoom levels, display selection when supported by the server, configurable color depth and compression.
 - Keyboard and mouse control, view-only mode, clipboard sharing and common remote keyboard shortcuts.
-- Two-pane local and remote file browser with multi-selection, drag and drop, file and folder transfers, progress and cancellation. The server must support the TightVNC file-transfer extension.
+- Two-pane local and remote file browser with multi-selection, drag and drop, file and folder transfers, progress and cancellation. A status indicator shows when transfers are active, completed or failed. The server must support the TightVNC file-transfer extension.
 - Address book with passwords stored in macOS Keychain, TCP port availability checks, and password-protected KeePass KDBX import and export.
 - Optional SSH tunneling using the system SSH client, and optional VeNCrypt X.509 TLS.
 

@@ -11,6 +11,10 @@ enum RemoteDisplaySelection: String, CaseIterable {
     case all
 }
 
+enum FileTransferIndicatorState: Equatable {
+    case idle, transferring, completed, failed
+}
+
 enum RFBCompressionType: String, CaseIterable, Identifiable {
     case automatic
     case tight
@@ -135,6 +139,7 @@ final class ViewerModel: ObservableObject {
     @Published var remoteSort: RemoteSortKey = .name
     @Published var remoteSortAscending = true
     @Published private(set) var transferStatus = ""
+    @Published private(set) var fileTransferIndicator: FileTransferIndicatorState = .idle
     @Published private(set) var transferProgress = 0.0
     @Published private(set) var isPreparingTransfer = false
     @Published private(set) var isTransferProgressIndeterminate = false
@@ -608,6 +613,7 @@ final class ViewerModel: ObservableObject {
     }
 
     private func stopConnectionResources() {
+        if canCancelTransfer { fileTransferIndicator = .failed }
         activeSession = UUID()
         uploadSizePreparationTask?.cancel()
         uploadSizePreparationTask = nil
@@ -791,13 +797,17 @@ final class ViewerModel: ObservableObject {
         isTransferring = true
         canCancelTransfer = true
         cancelTransferRequested = false
+        fileTransferIndicator = .transferring
         Task {
             defer { scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() } }
             await upload(urls)
         }
     }
 
-    func showFileDropError(_ message: String) { showError(message) }
+    func showFileDropError(_ message: String) {
+        fileTransferIndicator = .failed
+        showError(message)
+    }
 
     func cancelTransfer() {
         guard canCancelTransfer else { return }
@@ -843,6 +853,7 @@ final class ViewerModel: ObservableObject {
         isTransferring = true
         canCancelTransfer = true
         cancelTransferRequested = false
+        fileTransferIndicator = .transferring
         Task { await downloadItems(items, to: destinationFolder, singleFileTarget: singleFileTarget) }
     }
 
@@ -857,6 +868,7 @@ final class ViewerModel: ObservableObject {
         isTransferring = true
         canCancelTransfer = true
         cancelTransferRequested = false
+        fileTransferIndicator = .transferring
         Task { await downloadItems(items, to: directory, singleFileTarget: nil) }
     }
 
@@ -914,6 +926,7 @@ final class ViewerModel: ObservableObject {
 
     private func finishSession(_ token: UUID, error: (any Error)?) {
         guard activeSession == token else { return }
+        if canCancelTransfer { fileTransferIndicator = .failed }
         connectionHealthTask?.cancel()
         connectionHealthTask = nil
         sshTunnel?.stop()
@@ -976,9 +989,21 @@ final class ViewerModel: ObservableObject {
                     continue
                 }
 
+                // A file transfer can spend more than the desktop heartbeat
+                // interval writing or verifying a large file on the server.
+                // Its individual requests have their own bounded timeouts.
+                if self.canCancelTransfer {
+                    lastActivityObserved = now
+                    if self.pendingReplies.isEmpty, now - lastProbe >= .seconds(2) {
+                        lastProbe = now
+                        client.probeServerActivity()
+                    }
+                    continue
+                }
+
                 let silence = now - lastActivityObserved
-                if silence >= .seconds(5) {
-                    self.status = "No server data for 5 seconds · reconnecting…"
+                if silence >= .seconds(10) {
+                    self.status = "No server data for 10 seconds · reconnecting…"
                     client.close()
                     return
                 }
@@ -1095,6 +1120,11 @@ final class ViewerModel: ObservableObject {
         if cancelTransferRequested { throw TransferFailure.cancelled }
     }
 
+    private func checkTransferSession(_ session: UUID) throws {
+        guard activeSession == session, client != nil else { throw RFBError.connectionClosed }
+        try checkTransferCancellation()
+    }
+
     private func applyImageEncodingOptions() {
         client?.setImageEncodingOptions(
             jpegQuality: compressionType.supportsJPEG && jpegQuality > 0 ? jpegQuality : nil,
@@ -1134,8 +1164,16 @@ final class ViewerModel: ObservableObject {
                 }
                 return
             }
+            let timeoutSeconds: Int64
+            if case .md5(_, _, let length) = request {
+                // Slow disks may need several minutes to hash a multi-GB file.
+                timeoutSeconds = Int64(max(60, min(3_600, length / (1 << 20))))
+            } else {
+                timeoutSeconds = 60
+            }
             let timeout = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(60))
+                do { try await Task.sleep(for: .seconds(timeoutSeconds)) }
+                catch { return }
                 self?.timeoutReply(id, poisonOnTimeout: poisonOnTimeout)
             }
             if let index = pendingReplies.firstIndex(where: { $0.id == id }) {
@@ -1322,6 +1360,7 @@ final class ViewerModel: ObservableObject {
             }
             transferProgress = 1
             transferStatus = "Upload complete · \(Self.byteString(uploadedBytes))"
+            fileTransferIndicator = .completed
         } catch is CancellationError {
             if activeSession == session { report(TransferFailure.cancelled) }
         } catch {
@@ -1330,6 +1369,7 @@ final class ViewerModel: ObservableObject {
     }
 
     private func uploadFile(_ source: URL, to destination: String, replaceExisting: Bool) async throws {
+        let session = activeSession
         let attributes = try FileManager.default.attributesOfItem(atPath: source.path)
         let date = (attributes[.modificationDate] as? Date) ?? Date()
         let modified = UInt64(max(0, date.timeIntervalSince1970 * 1000))
@@ -1345,8 +1385,12 @@ final class ViewerModel: ObservableObject {
         var truncatePartial = true
         if let existingPartial, existingPartial.size <= size {
             if supportsFileTransferMD5 {
+                transferStatus = "Checking partial \(source.lastPathComponent) on this Mac…"
                 let localPrefix = try await fileMD5(source, byteCount: existingPartial.size)
+                try checkTransferSession(session)
+                transferStatus = "Checking partial \(source.lastPathComponent) on the remote computer…"
                 let remotePrefix = try await remoteMD5(path: partialPath, offset: 0, length: existingPartial.size)
+                try checkTransferSession(session)
                 if localPrefix == remotePrefix {
                     offset = existingPartial.size
                     truncatePartial = false
@@ -1402,8 +1446,12 @@ final class ViewerModel: ObservableObject {
             throw TransferFailure.integrity("The remote partial file has an unexpected size; it was retained.")
         }
         if supportsFileTransferMD5 {
+            transferStatus = "Verifying \(source.lastPathComponent) on this Mac…"
             let localDigest = try await fileMD5(source)
+            try checkTransferSession(session)
+            transferStatus = "Verifying \(source.lastPathComponent) on the remote computer…"
             let remoteDigest = try await remoteMD5(path: partialPath, offset: 0, length: size)
+            try checkTransferSession(session)
             guard localDigest == remoteDigest else {
                 throw TransferFailure.integrity("The remote copy did not match the local file.")
             }
@@ -1524,6 +1572,7 @@ final class ViewerModel: ObservableObject {
             }
             transferProgress = 1
             transferStatus = "Download complete · \(items.count) item(s)"
+            fileTransferIndicator = .completed
         } catch {
             if activeSession == session { report(error) }
         }
@@ -1555,6 +1604,7 @@ final class ViewerModel: ObservableObject {
     }
 
     private func downloadFileThrowing(_ remote: String, to local: URL, expectedSize: UInt64, modified: UInt64, flags: UInt16) async throws {
+        let session = activeSession
         try FileManager.default.createDirectory(at: local.deletingLastPathComponent(), withIntermediateDirectories: true)
         try rejectLocalSymbolicLink(local)
         if FileManager.default.fileExists(atPath: local.path),
@@ -1574,8 +1624,12 @@ final class ViewerModel: ObservableObject {
                     try FileManager.default.removeItem(at: partial)
                 case .resume:
                     if supportsFileTransferMD5 {
+                        transferStatus = "Checking partial \(local.lastPathComponent) on this Mac…"
                         let localPrefix = try await fileMD5(partial, byteCount: partialSize)
+                        try checkTransferSession(session)
+                        transferStatus = "Checking partial \(local.lastPathComponent) on the remote computer…"
                         let remotePrefix = try await remoteMD5(path: remote, offset: 0, length: partialSize)
+                        try checkTransferSession(session)
                         if localPrefix == remotePrefix { offset = partialSize }
                         else { try FileManager.default.removeItem(at: partial) }
                     } else {
@@ -1631,8 +1685,12 @@ final class ViewerModel: ObservableObject {
                     throw TransferFailure.integrity("The remote file size changed during transfer; the partial copy was retained.")
                 }
                 if supportsFileTransferMD5 {
+                    transferStatus = "Verifying \(local.lastPathComponent) on this Mac…"
                     let localDigest = try await fileMD5(partial, byteCount: received)
+                    try checkTransferSession(session)
+                    transferStatus = "Verifying \(local.lastPathComponent) on the remote computer…"
                     let remoteDigest = try await remoteMD5(path: remote, offset: 0, length: received)
+                    try checkTransferSession(session)
                     guard localDigest == remoteDigest else {
                         throw TransferFailure.integrity("The downloaded file did not match the remote file; the partial copy was retained.")
                     }
@@ -1739,9 +1797,11 @@ final class ViewerModel: ObservableObject {
 
     private func report(_ error: any Error) {
         if let failure = error as? TransferFailure, case .cancelled = failure {
+            fileTransferIndicator = .idle
             transferStatus = "Transfer stopped; partial data is available to resume."
             return
         }
+        fileTransferIndicator = .failed
         showError(error.localizedDescription)
     }
 
