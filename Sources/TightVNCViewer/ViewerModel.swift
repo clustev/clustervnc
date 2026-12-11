@@ -190,15 +190,41 @@ final class ViewerModel: ObservableObject {
 
     var connectedClient: RFBClient? { client }
 
-    var hasSecondDisplay: Bool { remoteDisplays.count > 1 }
+    private var estimatedDualDisplayLayout: [RFBScreen]? {
+        guard let framebuffer, framebuffer.width.isMultiple(of: 2) else { return nil }
+        let halfWidth = framebuffer.width / 2
+        let perDisplayAspectRatio = Double(halfWidth) / Double(framebuffer.height)
+        // TightVNC can provide one panoramic framebuffer without a monitor
+        // layout. A common two-monitor desktop is two matching 4:3–16:10-ish
+        // displays side by side; avoid guessing for ordinary single displays.
+        guard (1.3...2.15).contains(perDisplayAspectRatio) else { return nil }
+        return [
+            RFBScreen(number: 1, rect: RFBRect(x: 0, y: 0, width: halfWidth, height: framebuffer.height)),
+            RFBScreen(number: 2, rect: RFBRect(x: halfWidth, y: 0, width: framebuffer.width - halfWidth, height: framebuffer.height)),
+        ]
+    }
+
+    private var displayLayout: [RFBScreen] {
+        if remoteDisplays.count > 1 { return remoteDisplays }
+        // Use the server's exact layout whenever it reports multiple screens.
+        // Otherwise split only when the framebuffer shape strongly resembles
+        // two equal displays arranged horizontally.
+        return estimatedDualDisplayLayout ?? remoteDisplays
+    }
+
+    var displayLayoutIsEstimated: Bool {
+        remoteDisplays.count < 2 && estimatedDualDisplayLayout != nil
+    }
+
+    var hasSecondDisplay: Bool { displayLayout.count > 1 }
 
     var selectedDisplayViewport: RFBRect? {
         guard let framebuffer else { return nil }
         let bounds = framebuffer.bounds
         let requested: RFBRect?
         switch selectedDisplay {
-        case .first: requested = remoteDisplays.first?.rect
-        case .second: requested = hasSecondDisplay ? remoteDisplays.dropFirst().first?.rect : nil
+        case .first: requested = displayLayout.first?.rect
+        case .second: requested = hasSecondDisplay ? displayLayout.dropFirst().first?.rect : nil
         case .all: requested = bounds
         }
         let clipped = (requested ?? bounds).intersection(bounds)

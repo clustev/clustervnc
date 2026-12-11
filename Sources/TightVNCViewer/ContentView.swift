@@ -239,6 +239,9 @@ struct ViewerSessionView: View {
         @ViewBuilder label: () -> Label
     ) -> some View {
         let isSelected = model.selectedDisplay == selection
+        let helpText = model.displayLayoutIsEstimated
+            ? "\(title) · estimated from the combined desktop image"
+            : title
         return Button {
             model.selectedDisplay = selection
         } label: {
@@ -261,8 +264,8 @@ struct ViewerSessionView: View {
         .buttonStyle(.plain)
         .disabled(!enabled || !isConnected || model.selectedPane != ViewerPane.desktop.rawValue)
         .opacity(enabled ? 1 : 0.38)
-        .help(title)
-        .accessibilityLabel(title)
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 
     private var disconnectedSessionPane: some View {

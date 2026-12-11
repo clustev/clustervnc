@@ -1,0 +1,36 @@
+name: Build and publish Apple Silicon release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build app bundle
+        run: |
+          test "$(uname -m)" = "arm64"
+          ./build-app.sh
+          codesign --verify --deep --strict dist/ClusterVNC.app
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/ClusterVNC.app/Contents/Info.plist
+          shasum -a 256 dist/ClusterVNC-AppleSilicon.zip > dist/ClusterVNC-AppleSilicon.zip.sha256
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist)
+          gh release create "$GITHUB_REF_NAME" \
+            dist/ClusterVNC-AppleSilicon.zip \
+            dist/ClusterVNC-AppleSilicon.zip.sha256 \
+            --title "ClusterVNC $VERSION (build $BUILD)" \
+            --notes-file "release-notes/$GITHUB_REF_NAME.md"
